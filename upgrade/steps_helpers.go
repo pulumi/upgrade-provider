@@ -16,6 +16,7 @@ import (
 
 	"github.com/pulumi/pulumi/sdk/v3/go/common/util/contract"
 
+	"github.com/pulumi/upgrade-provider/colorize"
 	stepv2 "github.com/pulumi/upgrade-provider/step/v2"
 )
 
@@ -275,16 +276,29 @@ var setCurrentUpstreamFromPatched = stepv2.Func10E("Set Upstream From Patched", 
 		version = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(ref, "refs/tags/"), "^{}"))
 	}
 	if version == "" {
-		return fmt.Errorf("no tags match expected SHA '%s'", string(sha))
+		return warnInCheckMode(ctx, fmt.Errorf("no tags match expected SHA '%s'", string(sha)))
 	}
 
 	var err error
 	repo.currentUpstreamVersion, err = semver.NewVersion(version)
 	if err != nil {
-		return fmt.Errorf("current upstream version '%s': %w", version, err)
+		return warnInCheckMode(ctx, fmt.Errorf("current upstream version '%s': %w", version, err))
 	}
 	return nil
 })
+
+// warnInCheckMode downgrades err to a warning when only checking for a new upstream
+// version. The current upstream version is then left unknown, so the upgrade issue for
+// the latest upstream release is still filed. Outside check mode err is returned as is.
+func warnInCheckMode(ctx context.Context, err error) error {
+	if !GetContext(ctx).OnlyCheckUpstream {
+		return err
+	}
+	msg := fmt.Sprintf("could not determine the current upstream version: %s", err)
+	stepv2.SetLabel(ctx, colorize.Warn(msg))
+	fmt.Fprintln(os.Stderr, colorize.Warn("Warning: "+msg))
+	return nil
+}
 
 // SetCurrentUpstreamFromPlain sets repo.currentUpstreamVersion to the version pointed to in
 // provider/go.mod if the version is valid semver. Otherwise try to resolve a pseudo version against

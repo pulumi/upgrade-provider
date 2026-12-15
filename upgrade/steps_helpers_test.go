@@ -2,6 +2,7 @@ package upgrade
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"github.com/Masterminds/semver/v3"
 	"github.com/hexops/autogold/v2"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"golang.org/x/mod/module"
 
 	"github.com/pulumi/upgrade-provider/step/v2"
@@ -384,4 +386,93 @@ func TestFromUpstreamReleasesBetaIgnored(t *testing.T) {
 	  "impure": true
 	}
 ]`), "From Upstream Releases", getExpectedTargetLatest)
+}
+
+func TestSetCurrentUpstreamFromPatchedUnresolvable(t *testing.T) {
+	t.Parallel()
+
+	const sha = "1e01c97b2b3c4d5e6f708192a3b4c5d6e7f80912"
+	const remote = "https://github.com/example/terraform-provider-example"
+
+	tests := []struct {
+		name      string
+		checkMode bool
+		tags      string
+		wantErr   string
+	}{
+		{
+			name:      "untagged commit, check mode",
+			checkMode: true,
+			tags:      "0123456789abcdef0123456789abcdef01234567\trefs/tags/v1.0.0\n",
+		},
+		{
+			name:    "untagged commit, upgrade",
+			tags:    "0123456789abcdef0123456789abcdef01234567\trefs/tags/v1.0.0\n",
+			wantErr: "no tags match expected SHA '" + sha + "'",
+		},
+		{
+			name:      "non-semver tag, check mode",
+			checkMode: true,
+			tags:      sha + "\trefs/tags/nightly\n",
+		},
+		{
+			name:    "non-semver tag, upgrade",
+			tags:    sha + "\trefs/tags/nightly\n",
+			wantErr: "current upstream version 'nightly'",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			encode := func(elem any) json.RawMessage {
+				b, err := json.Marshal(elem)
+				require.NoError(t, err)
+				return b
+			}
+			git := func(args []string, out string) *step.Step {
+				return &step.Step{
+					Name:    "git",
+					Inputs:  encode([]any{"git", args}),
+					Outputs: encode([]any{out, nil}),
+					Impure:  true,
+				}
+			}
+
+			// A failed step records its error output as an opaque JSON object.
+			var stepErr any
+			if tt.wantErr != "" {
+				stepErr = struct{}{}
+			}
+
+			repo := &ProviderRepo{Name: "pulumi-example", Org: "pulumi"}
+			replay, err := json.Marshal(step.ReplayV1{Pipelines: []step.RecordV1{{
+				Name: t.Name(),
+				Steps: []*step.Step{
+					{
+						Name:    "Set Upstream From Patched",
+						Inputs:  encode([]any{repo}),
+						Outputs: encode([]any{stepErr}),
+					},
+					git([]string{"ls-tree", "", "upstream", "--object-only"}, sha+"\n"),
+					git([]string{"submodule", "init"}, ""),
+					git([]string{"config", "--get", "submodule.upstream.url"}, remote+"\n"),
+					git([]string{"ls-remote", "--tags", remote}, tt.tags),
+				},
+			}}})
+			require.NoError(t, err)
+
+			ctx := (&Context{OnlyCheckUpstream: tt.checkMode}).Wrap(context.Background())
+			ctx = step.WithEnv(ctx, step.NewReplay(t, replay))
+
+			err = step.CallWithReplay(ctx, t.Name(), "Set Upstream From Patched",
+				setCurrentUpstreamFromPatched)
+			if tt.wantErr == "" {
+				assert.NoError(t, err)
+			} else {
+				assert.ErrorContains(t, err, tt.wantErr)
+			}
+		})
+	}
 }
